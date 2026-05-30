@@ -1,17 +1,16 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   Clock, MapPin, Camera, CalendarDays, CheckCircle2, XCircle, LogIn, LogOut,
-  User, FileText, Home, History, RefreshCw, ShieldCheck,
+  User, FileText, Home, History, RefreshCw, ShieldCheck, Mail, Lock,
   Plane, Stethoscope, Briefcase, Hourglass, AlertTriangle, X, Image as ImageIcon
 } from "lucide-react";
+import { supabase, configured } from "./supabaseClient";
 
 /* ============================================================
-   HADIR·  — Aplikasi Absensi Perusahaan (versi deploy)
-   Penyimpanan: localStorage (cocok untuk prototipe / demo).
-   Untuk produksi, ganti loadData/saveData dengan panggilan API.
+   HADIR·  — Absensi Perusahaan (Supabase: multi-user + RLS)
+   Login per karyawan, data tersimpan di database Supabase.
    ============================================================ */
 
-const STORAGE_KEY = "absensi_app_data_v1";
 const JAM_MASUK = "08:00";
 
 const LEAVE_TYPES = [
@@ -20,8 +19,6 @@ const LEAVE_TYPES = [
   { id: "sakit", label: "Sakit", icon: Stethoscope },
   { id: "dinas", label: "Dinas Luar", icon: Briefcase },
 ];
-
-const ME = { id: "u1", nama: "Andi Pratama", nip: "EMP-1024", divisi: "Teknologi" };
 
 /* ---------- util ---------- */
 const pad = (n) => String(n).padStart(2, "0");
@@ -32,39 +29,19 @@ const fmtTanggal = (iso) =>
 const fmtTanggalPendek = (iso) =>
   new Date(iso).toLocaleDateString("id-ID", { day: "numeric", month: "short", year: "numeric" });
 const isTerlambat = (d) => fmtJam(d) > JAM_MASUK;
-const uid = () => Math.random().toString(36).slice(2, 9);
+const initials = (nama) => (nama || "?").split(" ").map((w) => w[0]).join("").slice(0, 2).toUpperCase();
 
-/* ---------- seed data ---------- */
-function seed() {
-  const t = new Date();
-  const ymd = todayKey(t);
-  return {
-    attendance: [
-      { id: uid(), userId: "u2", nama: "Siti Rahma", nip: "EMP-1011", divisi: "Keuangan",
-        tanggal: ymd, masuk: { jam: "07:54", lat: -7.4256, lng: 109.2393 }, pulang: null, terlambat: false, foto: null },
-      { id: uid(), userId: "u3", nama: "Budi Santoso", nip: "EMP-1008", divisi: "Operasional",
-        tanggal: ymd, masuk: { jam: "08:21", lat: -7.4271, lng: 109.2351 }, pulang: null, terlambat: true, foto: null },
-    ],
-    leaves: [
-      { id: uid(), userId: "u2", nama: "Siti Rahma", tipe: "cuti", mulai: ymd, selesai: ymd,
-        alasan: "Acara keluarga di luar kota.", status: "menunggu", dibuat: t.toISOString() },
-      { id: uid(), userId: "u3", nama: "Budi Santoso", tipe: "sakit", mulai: ymd, selesai: ymd,
-        alasan: "Demam, surat dokter menyusul.", status: "disetujui", dibuat: t.toISOString() },
-    ],
-  };
-}
-
-/* ---------- penyimpanan (localStorage) ---------- */
-function loadData() {
-  try {
-    const v = localStorage.getItem(STORAGE_KEY);
-    if (v) return JSON.parse(v);
-  } catch (e) { /* abaikan */ }
-  return null;
-}
-function saveData(data) {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch (e) {}
-}
+/* ---------- map baris DB -> bentuk yang dipakai komponen ---------- */
+const mapAtt = (r) => ({
+  id: r.id, userId: r.user_id, nama: r.nama, nip: r.nip, divisi: r.divisi, tanggal: r.tanggal,
+  masuk: r.masuk_jam ? { jam: r.masuk_jam, lat: r.masuk_lat, lng: r.masuk_lng } : null,
+  pulang: r.pulang_jam ? { jam: r.pulang_jam, lat: r.pulang_lat, lng: r.pulang_lng } : null,
+  terlambat: r.terlambat, foto: r.foto,
+});
+const mapLeave = (r) => ({
+  id: r.id, userId: r.user_id, nama: r.nama, tipe: r.tipe, mulai: r.mulai, selesai: r.selesai,
+  alasan: r.alasan, status: r.status, dibuat: r.created_at,
+});
 
 /* ---------- lokasi ---------- */
 function getLokasi() {
@@ -94,107 +71,237 @@ function frameToDataUrl(source, isVideo) {
   return canvas.toDataURL("image/jpeg", 0.6);
 }
 
-/* ============================================================ */
+/* ============================================================
+   ROOT: kelola sesi & profil
+   ============================================================ */
 export default function App() {
-  const [data, setData] = useState(null);
-  const [role, setRole] = useState("karyawan");
+  const [session, setSession] = useState(null);
+  const [profile, setProfile] = useState(null);
+  const [ready, setReady] = useState(false);
+
+  useEffect(() => {
+    if (!configured) { setReady(true); return; }
+    let active = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      setSession(data.session);
+      if (!data.session) setReady(true);
+    });
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => {
+      setSession(s);
+      if (!s) { setProfile(null); setReady(true); }
+    });
+    return () => { active = false; sub.subscription.unsubscribe(); };
+  }, []);
+
+  useEffect(() => {
+    if (!session) return;
+    let active = true;
+    (async () => {
+      const { data, error } = await supabase.from("profiles").select("*").eq("id", session.user.id).single();
+      if (!active) return;
+      if (error || !data) {
+        setProfile({ id: session.user.id, nama: "Karyawan", nip: "", divisi: "", role: "karyawan" });
+      } else {
+        setProfile(data);
+      }
+      setReady(true);
+    })();
+    return () => { active = false; };
+  }, [session]);
+
+  const logout = async () => { await supabase.auth.signOut(); };
+
+  if (!configured) return <Frame><ConfigWarning /><Styles /></Frame>;
+  if (!ready) return <Frame><Loader /><Styles /></Frame>;
+  if (!session) return <Frame><AuthScreen /><Styles /></Frame>;
+  if (!profile) return <Frame><Loader /><Styles /></Frame>;
+  return <Frame><Dashboard profile={profile} onLogout={logout} /><Styles /></Frame>;
+}
+
+/* ---------------- LAYAR LOGIN / DAFTAR ---------------- */
+function AuthScreen() {
+  const [mode, setMode] = useState("login");
+  const [email, setEmail] = useState("");
+  const [pass, setPass] = useState("");
+  const [nama, setNama] = useState("");
+  const [nip, setNip] = useState("");
+  const [divisi, setDivisi] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState("");
+
+  const submit = async () => {
+    setBusy(true); setMsg("");
+    try {
+      if (mode === "login") {
+        const { error } = await supabase.auth.signInWithPassword({ email, password: pass });
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.auth.signUp({
+          email, password: pass, options: { data: { nama, nip, divisi } },
+        });
+        if (error) throw error;
+        setMsg("Akun dibuat. Jika diminta verifikasi email, cek inbox dulu, lalu login.");
+        setMode("login");
+      }
+    } catch (e) { setMsg(e.message || "Terjadi kesalahan."); }
+    finally { setBusy(false); }
+  };
+
+  const valid = email.includes("@") && pass.length >= 6 && (mode === "login" || nama.trim().length >= 2);
+
+  return (
+    <div className="auth-wrap">
+      <div className="auth-brand">Hadir<span className="dot">·</span></div>
+      <div className="auth-sub">Absensi Perusahaan</div>
+      <div className="auth-card">
+        <div className="auth-tabs">
+          <button className={mode === "login" ? "on" : ""} onClick={() => { setMode("login"); setMsg(""); }}>Masuk</button>
+          <button className={mode === "daftar" ? "on" : ""} onClick={() => { setMode("daftar"); setMsg(""); }}>Daftar</button>
+        </div>
+
+        {mode === "daftar" && (
+          <>
+            <label className="fld-lbl">Nama lengkap</label>
+            <input className="inp" value={nama} onChange={(e) => setNama(e.target.value)} placeholder="cth. Andi Pratama" />
+            <div className="fld-row">
+              <div><label className="fld-lbl">NIP</label><input className="inp" value={nip} onChange={(e) => setNip(e.target.value)} placeholder="EMP-1024" /></div>
+              <div><label className="fld-lbl">Divisi</label><input className="inp" value={divisi} onChange={(e) => setDivisi(e.target.value)} placeholder="Teknologi" /></div>
+            </div>
+          </>
+        )}
+
+        <label className="fld-lbl">Email</label>
+        <div className="inp-ic"><Mail size={15} /><input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="nama@email.com" type="email" /></div>
+        <label className="fld-lbl">Kata sandi</label>
+        <div className="inp-ic"><Lock size={15} /><input value={pass} onChange={(e) => setPass(e.target.value)} placeholder="min. 6 karakter" type="password" /></div>
+
+        {msg && <div className="auth-msg">{msg}</div>}
+
+        <button className={`big-btn masuk ${!valid || busy ? "off" : ""}`} disabled={!valid || busy} onClick={submit}>
+          {busy ? <RefreshCw size={18} className="spin" /> : (mode === "login" ? <LogIn size={18} /> : <User size={18} />)}
+          {mode === "login" ? "Masuk" : "Buat Akun"}
+        </button>
+      </div>
+      <div className="auth-foot">Karyawan baru? Pilih “Daftar”. Peran admin diatur oleh pengelola.</div>
+    </div>
+  );
+}
+
+/* ---------------- DASHBOARD (setelah login) ---------------- */
+function Dashboard({ profile, onLogout }) {
   const [tab, setTab] = useState("beranda");
   const [now, setNow] = useState(new Date());
+  const [attendance, setAttendance] = useState([]);
+  const [leaves, setLeaves] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
   const [capture, setCapture] = useState(null);
   const [showCuti, setShowCuti] = useState(false);
 
+  const role = profile.role === "admin" ? "admin" : "karyawan";
+
   useEffect(() => { const t = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(t); }, []);
 
-  useEffect(() => {
-    const d = loadData();
-    if (d) setData(d);
-    else { const s = seed(); setData(s); saveData(s); }
+  const refresh = useCallback(async () => {
+    try {
+      setErr("");
+      const [a, l] = await Promise.all([
+        supabase.from("attendance").select("*").order("created_at", { ascending: false }),
+        supabase.from("leaves").select("*").order("created_at", { ascending: false }),
+      ]);
+      if (a.error) throw a.error;
+      if (l.error) throw l.error;
+      setAttendance((a.data || []).map(mapAtt));
+      setLeaves((l.data || []).map(mapLeave));
+    } catch (e) { setErr(e.message || "Gagal memuat data."); }
+    finally { setLoading(false); }
   }, []);
 
-  const update = useCallback((updater) => {
-    setData((prev) => { const next = updater(prev); saveData(next); return next; });
-  }, []);
+  useEffect(() => { refresh(); }, [refresh]);
 
-  if (!data) {
-    return (
-      <Frame>
-        <div className="center-load"><RefreshCw className="spin" size={26} /><span>Memuat…</span></div>
-        <Styles />
-      </Frame>
-    );
-  }
+  const absenHariIni = attendance.find((a) => a.userId === profile.id && a.tanggal === todayKey());
 
-  const absenHariIni = data.attendance.find((a) => a.userId === ME.id && a.tanggal === todayKey());
-
-  const submitCapture = ({ mode, lokasi, foto }) => {
+  const submitCapture = async ({ mode, lokasi, foto }) => {
     const d = new Date();
-    if (mode === "masuk") {
-      const rec = {
-        id: uid(), userId: ME.id, nama: ME.nama, nip: ME.nip, divisi: ME.divisi,
-        tanggal: todayKey(d), masuk: { jam: fmtJam(d), lat: lokasi.lat, lng: lokasi.lng }, pulang: null,
-        terlambat: isTerlambat(d), foto,
-      };
-      update((p) => ({ ...p, attendance: [rec, ...p.attendance] }));
-    } else {
-      update((p) => ({
-        ...p,
-        attendance: p.attendance.map((a) =>
-          a.id === absenHariIni.id ? { ...a, pulang: { jam: fmtJam(d), lat: lokasi.lat, lng: lokasi.lng }, fotoPulang: foto } : a
-        ),
-      }));
-    }
     setCapture(null);
+    try {
+      if (mode === "masuk") {
+        const { error } = await supabase.from("attendance").insert({
+          user_id: profile.id, nama: profile.nama, nip: profile.nip, divisi: profile.divisi,
+          tanggal: todayKey(d), masuk_jam: fmtJam(d), masuk_lat: lokasi.lat, masuk_lng: lokasi.lng,
+          terlambat: isTerlambat(d), foto,
+        });
+        if (error) throw error;
+      } else if (absenHariIni) {
+        const { error } = await supabase.from("attendance").update({
+          pulang_jam: fmtJam(d), pulang_lat: lokasi.lat, pulang_lng: lokasi.lng,
+        }).eq("id", absenHariIni.id);
+        if (error) throw error;
+      }
+      await refresh();
+    } catch (e) { setErr(e.message); }
   };
 
-  const ajukanCuti = (form) => {
-    const rec = { id: uid(), userId: ME.id, nama: ME.nama, ...form, status: "menunggu", dibuat: new Date().toISOString() };
-    update((p) => ({ ...p, leaves: [rec, ...p.leaves] }));
+  const ajukanCuti = async (form) => {
     setShowCuti(false);
+    try {
+      const { error } = await supabase.from("leaves").insert({
+        user_id: profile.id, nama: profile.nama, ...form, status: "menunggu",
+      });
+      if (error) throw error;
+      await refresh();
+    } catch (e) { setErr(e.message); }
   };
 
-  const putusanCuti = (id, status) =>
-    update((p) => ({ ...p, leaves: p.leaves.map((l) => (l.id === id ? { ...l, status } : l)) }));
+  const putusanCuti = async (id, status) => {
+    try {
+      const { error } = await supabase.from("leaves").update({ status }).eq("id", id);
+      if (error) throw error;
+      await refresh();
+    } catch (e) { setErr(e.message); }
+  };
 
   const navItems = role === "karyawan"
     ? [{ id: "beranda", label: "Absen", icon: Home }, { id: "riwayat", label: "Riwayat", icon: History }, { id: "cuti", label: "Cuti", icon: CalendarDays }]
     : [{ id: "beranda", label: "Kehadiran", icon: ShieldCheck }, { id: "cuti", label: "Pengajuan", icon: CalendarDays }];
 
   return (
-    <Frame>
+    <>
       <header className="hdr">
         <div className="hdr-row">
           <div className="brand">Hadir<span className="dot">·</span></div>
-          <button className="role-btn" onClick={() => { setRole(role === "karyawan" ? "admin" : "karyawan"); setTab("beranda"); }}>
-            {role === "karyawan" ? <><User size={13} /> Karyawan</> : <><ShieldCheck size={13} /> Admin</>}
-            <RefreshCw size={12} className="role-swap" />
-          </button>
-        </div>
-        {role === "karyawan" && (
-          <div className="hdr-id">
-            <div className="ava">{ME.nama.split(" ").map((w) => w[0]).join("").slice(0, 2)}</div>
-            <div>
-              <div className="hdr-nama">{ME.nama}</div>
-              <div className="hdr-sub">{ME.nip} · {ME.divisi}</div>
-            </div>
+          <div className="hdr-right">
+            <span className="role-badge">{role === "admin" ? <><ShieldCheck size={12} /> Admin</> : <><User size={12} /> Karyawan</>}</span>
+            <button className="logout-btn" onClick={onLogout} title="Keluar"><LogOut size={16} /></button>
           </div>
-        )}
+        </div>
+        <div className="hdr-id">
+          <div className="ava">{initials(profile.nama)}</div>
+          <div>
+            <div className="hdr-nama">{profile.nama}</div>
+            <div className="hdr-sub">{[profile.nip, profile.divisi].filter(Boolean).join(" · ") || "—"}</div>
+          </div>
+        </div>
       </header>
 
+      {err && <div className="err-banner"><AlertTriangle size={14} /> {err} <button onClick={() => setErr("")}><X size={13} /></button></div>}
+
       <main className="scroll">
-        {role === "karyawan" && tab === "beranda" && (
-          <Beranda now={now} absen={absenHariIni} onAbsen={(mode) => setCapture({ mode })} />
-        )}
-        {role === "karyawan" && tab === "riwayat" && (
-          <Riwayat list={data.attendance.filter((a) => a.userId === ME.id)} />
-        )}
-        {role === "karyawan" && tab === "cuti" && (
-          <CutiKaryawan list={data.leaves.filter((l) => l.userId === ME.id)} onAjukan={() => setShowCuti(true)} />
-        )}
-        {role === "admin" && tab === "beranda" && (
-          <AdminKehadiran list={data.attendance} />
-        )}
-        {role === "admin" && tab === "cuti" && (
-          <AdminCuti list={data.leaves} onPutusan={putusanCuti} />
+        {loading ? <Loader inline /> : (
+          <>
+            {role === "karyawan" && tab === "beranda" && (
+              <Beranda now={now} absen={absenHariIni} onAbsen={(mode) => setCapture({ mode })} />
+            )}
+            {role === "karyawan" && tab === "riwayat" && (
+              <Riwayat list={attendance.filter((a) => a.userId === profile.id)} />
+            )}
+            {role === "karyawan" && tab === "cuti" && (
+              <CutiKaryawan list={leaves.filter((l) => l.userId === profile.id)} onAjukan={() => setShowCuti(true)} />
+            )}
+            {role === "admin" && tab === "beranda" && <AdminKehadiran list={attendance} />}
+            {role === "admin" && tab === "cuti" && <AdminCuti list={leaves} onPutusan={putusanCuti} />}
+          </>
         )}
       </main>
 
@@ -211,8 +318,7 @@ export default function App() {
 
       {capture && <CaptureModal mode={capture.mode} onClose={() => setCapture(null)} onSubmit={submitCapture} />}
       {showCuti && <CutiForm onClose={() => setShowCuti(false)} onSubmit={ajukanCuti} />}
-      <Styles />
-    </Frame>
+    </>
   );
 }
 
@@ -245,14 +351,10 @@ function Beranda({ now, absen, onAbsen }) {
       </div>
 
       {!sudahMasuk && (
-        <button className="big-btn masuk" onClick={() => onAbsen("masuk")}>
-          <LogIn size={22} /> Absen Masuk
-        </button>
+        <button className="big-btn masuk" onClick={() => onAbsen("masuk")}><LogIn size={22} /> Absen Masuk</button>
       )}
       {sudahMasuk && !sudahPulang && (
-        <button className="big-btn pulang" onClick={() => onAbsen("pulang")}>
-          <LogOut size={22} /> Absen Pulang
-        </button>
+        <button className="big-btn pulang" onClick={() => onAbsen("pulang")}><LogOut size={22} /> Absen Pulang</button>
       )}
       {sudahPulang && (
         <div className="done-card"><CheckCircle2 size={20} /> Absensi hari ini selesai. Sampai jumpa besok!</div>
@@ -300,7 +402,6 @@ function CaptureModal({ mode, onClose, onSubmit }) {
   };
 
   const lokasiSiap = lokasi !== null;
-  const bisaSubmit = lokasiSiap;
 
   return (
     <div className="modal-bg" onClick={onClose}>
@@ -311,18 +412,15 @@ function CaptureModal({ mode, onClose, onSubmit }) {
         </div>
 
         <div className="cam-wrap">
-          {foto ? (
-            <img src={foto} alt="selfie" className="cam-shot" />
-          ) : camErr ? (
-            <div className="cam-fallback">
-              <ImageIcon size={30} />
-              <p>Kamera tidak tersedia / izin ditolak.</p>
-              <button className="mini-btn" onClick={() => fileRef.current?.click()}>Pilih / Ambil Foto</button>
-              <input ref={fileRef} type="file" accept="image/*" capture="user" hidden onChange={onFile} />
-            </div>
-          ) : (
-            <video ref={videoRef} className="cam-video" playsInline muted />
-          )}
+          {foto ? <img src={foto} alt="selfie" className="cam-shot" />
+            : camErr ? (
+              <div className="cam-fallback">
+                <ImageIcon size={30} />
+                <p>Kamera tidak tersedia / izin ditolak.</p>
+                <button className="mini-btn" onClick={() => fileRef.current?.click()}>Pilih / Ambil Foto</button>
+                <input ref={fileRef} type="file" accept="image/*" capture="user" hidden onChange={onFile} />
+              </div>
+            ) : <video ref={videoRef} className="cam-video" playsInline muted />}
         </div>
         {!foto && !camErr && <button className="mini-btn shoot" onClick={ambilFoto}><Camera size={15} /> Ambil Selfie</button>}
         {foto && <button className="mini-btn ghost" onClick={() => { setFoto(null); setCamErr(true); }}>Ulangi foto</button>}
@@ -335,8 +433,8 @@ function CaptureModal({ mode, onClose, onSubmit }) {
         </div>
 
         <button
-          className={`big-btn ${mode === "masuk" ? "masuk" : "pulang"} ${!bisaSubmit ? "off" : ""}`}
-          disabled={!bisaSubmit}
+          className={`big-btn ${mode === "masuk" ? "masuk" : "pulang"} ${!lokasiSiap ? "off" : ""}`}
+          disabled={!lokasiSiap}
           onClick={() => onSubmit({ mode, lokasi: lokasi.ok ? lokasi : { lat: null, lng: null }, foto })}
         >
           {mode === "masuk" ? <LogIn size={20} /> : <LogOut size={20} />} Konfirmasi
@@ -412,7 +510,7 @@ function StatusPill({ status }) {
     disetujui: { t: "Disetujui", c: "ok", I: CheckCircle2 },
     ditolak: { t: "Ditolak", c: "no", I: XCircle },
   };
-  const s = map[status]; const I = s.I;
+  const s = map[status] || map.menunggu; const I = s.I;
   return <span className={`pill ${s.c}`}><I size={11} /> {s.t}</span>;
 }
 
@@ -460,21 +558,20 @@ function CutiForm({ onClose, onSubmit }) {
 /* ---------------- ADMIN: KEHADIRAN ---------------- */
 function AdminKehadiran({ list }) {
   const hari = list.filter((a) => a.tanggal === todayKey());
-  const hadir = hari.length, telat = hari.filter((a) => a.terlambat).length;
   return (
     <div className="page">
       <h2 className="page-title">Kehadiran Hari Ini</h2>
       <div className="stat-row">
-        <Stat n={hadir} l="Hadir" c="primary" />
-        <Stat n={telat} l="Terlambat" c="amber" />
+        <Stat n={hari.length} l="Hadir" c="primary" />
+        <Stat n={hari.filter((a) => a.terlambat).length} l="Terlambat" c="amber" />
         <Stat n={hari.filter((a) => a.pulang).length} l="Pulang" c="ink" />
       </div>
       {!hari.length ? <Empty icon={ShieldCheck} teks="Belum ada yang absen hari ini." /> : hari.map((a) => (
         <div key={a.id} className="adm-row">
-          <div className="adm-ava">{a.nama.split(" ").map((w) => w[0]).join("").slice(0, 2)}</div>
+          <div className="adm-ava">{initials(a.nama)}</div>
           <div className="adm-info">
             <div className="adm-nama">{a.nama}</div>
-            <div className="adm-sub">{a.divisi} · masuk {a.masuk.jam}{a.pulang ? ` · pulang ${a.pulang.jam}` : ""}</div>
+            <div className="adm-sub">{a.divisi || "—"} · masuk {a.masuk?.jam || "--:--"}{a.pulang ? ` · pulang ${a.pulang.jam}` : ""}</div>
           </div>
           {a.terlambat ? <span className="badge late">Telat</span> : <span className="badge ok">Tepat</span>}
         </div>
@@ -501,15 +598,21 @@ function AdminCuti({ list, onPutusan }) {
 }
 
 /* ---------------- shared ---------------- */
-function Empty({ icon: Ic, teks }) {
-  return <div className="empty"><Ic size={30} /><p>{teks}</p></div>;
+function Empty({ icon: Ic, teks }) { return <div className="empty"><Ic size={30} /><p>{teks}</p></div>; }
+function Loader({ inline }) {
+  return <div className={`center-load ${inline ? "inline" : ""}`}><RefreshCw className="spin" size={26} /><span>Memuat…</span></div>;
 }
-function Frame({ children }) {
+function ConfigWarning() {
   return (
-    <div className="stage">
-      <div className="device"><div className="screen">{children}</div></div>
+    <div className="cfg">
+      <AlertTriangle size={34} />
+      <h3>Supabase belum dikonfigurasi</h3>
+      <p>Isi <code>VITE_SUPABASE_URL</code> dan <code>VITE_SUPABASE_ANON_KEY</code> di file <code>.env</code> (lokal) atau di Environment Variables Vercel, lalu jalankan ulang / redeploy.</p>
     </div>
   );
+}
+function Frame({ children }) {
+  return <div className="stage"><div className="device"><div className="screen">{children}</div></div></div>;
 }
 
 /* ============================================================ STYLES ============================================================ */
@@ -522,19 +625,12 @@ function Styles() {
       --green:#1F6F54; --green-d:#16503D; --green-l:#E7F1ED;
       --amber:#C98A2B; --amber-l:#FBF1DF; --red:#BD473B; --red-l:#FBEAE7;
     }
-    .stage{ font-family:'Plus Jakarta Sans',system-ui,sans-serif; color:var(--ink);
-      min-height:100dvh; display:flex; }
-
-    /* MOBILE (default): full-screen, tanpa bingkai */
+    .stage{ font-family:'Plus Jakarta Sans',system-ui,sans-serif; color:var(--ink); min-height:100dvh; display:flex; }
     .device{ width:100%; min-height:100dvh; background:var(--bg); }
-    .screen{ width:100%; min-height:100dvh; background:var(--bg); display:flex; flex-direction:column;
-      position:relative; overflow:hidden; }
-
-    /* DESKTOP: tampil seperti ponsel di tengah */
+    .screen{ width:100%; min-height:100dvh; background:var(--bg); display:flex; flex-direction:column; position:relative; overflow:hidden; }
     @media (min-width:600px){
       .stage{ justify-content:center; align-items:flex-start; padding:18px 10px 40px;
-        background:
-          radial-gradient(circle at 20% 0%, #DDE6E0 0, transparent 45%),
+        background:radial-gradient(circle at 20% 0%, #DDE6E0 0, transparent 45%),
           radial-gradient(circle at 90% 100%, #E8E0D0 0, transparent 40%), var(--bg); }
       .device{ width:418px; min-height:auto; height:812px; background:#0c130f; border-radius:46px; padding:11px;
         box-shadow:0 32px 60px -20px rgba(20,40,30,.45), inset 0 0 0 2px #28332c; }
@@ -547,22 +643,24 @@ function Styles() {
     .hdr-row{ display:flex; justify-content:space-between; align-items:center; }
     .brand{ font-family:'Bricolage Grotesque',sans-serif; font-weight:800; font-size:24px; letter-spacing:-.5px; }
     .brand .dot{ color:#9BE7C4; }
-    .role-btn{ display:flex; align-items:center; gap:6px; background:rgba(255,255,255,.16); color:#fff;
-      border:none; padding:7px 11px; border-radius:30px; font-size:12.5px; font-weight:600; cursor:pointer;
-      font-family:inherit; backdrop-filter:blur(4px); transition:background .2s; }
-    .role-btn:hover{ background:rgba(255,255,255,.26); } .role-swap{ opacity:.7; }
+    .hdr-right{ display:flex; align-items:center; gap:8px; }
+    .role-badge{ display:flex; align-items:center; gap:5px; background:rgba(255,255,255,.16); padding:6px 11px; border-radius:30px; font-size:12px; font-weight:600; }
+    .logout-btn{ background:rgba(255,255,255,.16); border:none; color:#fff; width:32px; height:32px; border-radius:30px; display:grid; place-items:center; cursor:pointer; }
+    .logout-btn:hover{ background:rgba(255,255,255,.28); }
     .hdr-id{ display:flex; align-items:center; gap:12px; margin-top:16px; }
-    .ava{ width:42px; height:42px; border-radius:14px; background:rgba(255,255,255,.2);
-      display:grid; place-items:center; font-weight:700; font-size:15px; }
+    .ava{ width:42px; height:42px; border-radius:14px; background:rgba(255,255,255,.2); display:grid; place-items:center; font-weight:700; font-size:15px; }
     .hdr-nama{ font-weight:700; font-size:15.5px; } .hdr-sub{ font-size:12px; opacity:.8; }
+
+    .err-banner{ display:flex; align-items:center; gap:8px; background:var(--red-l); color:var(--red);
+      padding:10px 16px; font-size:12.5px; font-weight:600; }
+    .err-banner button{ margin-left:auto; background:none; border:none; color:var(--red); cursor:pointer; display:grid; place-items:center; }
 
     .scroll{ flex:1; overflow-y:auto; -webkit-overflow-scrolling:touch; }
     .scroll::-webkit-scrollbar{ width:0; }
     .page{ padding:18px 18px 22px; display:flex; flex-direction:column; gap:14px; }
     .page-title{ font-family:'Bricolage Grotesque',sans-serif; font-size:19px; font-weight:700; }
     .page-head{ display:flex; justify-content:space-between; align-items:center; }
-    .add-btn{ background:var(--green); color:#fff; border:none; padding:8px 14px; border-radius:20px;
-      font-weight:600; font-size:13px; cursor:pointer; font-family:inherit; }
+    .add-btn{ background:var(--green); color:#fff; border:none; padding:8px 14px; border-radius:20px; font-weight:600; font-size:13px; cursor:pointer; font-family:inherit; }
 
     .clock-card{ text-align:center; padding:14px 0 4px; }
     .clock-time{ font-family:'Bricolage Grotesque',sans-serif; font-size:58px; font-weight:800; letter-spacing:-2px; line-height:1; }
@@ -589,8 +687,7 @@ function Styles() {
     .big-btn.masuk{ background:linear-gradient(135deg,var(--green),var(--green-d)); box-shadow:0 12px 24px -10px rgba(31,111,84,.7); }
     .big-btn.pulang{ background:linear-gradient(135deg,#C98A2B,#A66E1C); box-shadow:0 12px 24px -10px rgba(201,138,43,.6); }
     .big-btn.off{ opacity:.45; cursor:not-allowed; box-shadow:none; }
-    .done-card{ display:flex; align-items:center; gap:10px; background:var(--green-l); color:var(--green-d);
-      padding:16px; border-radius:18px; font-weight:600; font-size:14px; }
+    .done-card{ display:flex; align-items:center; gap:10px; background:var(--green-l); color:var(--green-d); padding:16px; border-radius:18px; font-weight:600; font-size:14px; }
     .hint{ display:flex; align-items:center; justify-content:center; gap:6px; color:var(--muted); font-size:11.5px; margin-top:2px; }
 
     .rw-card{ background:var(--card); border:1px solid var(--line); border-radius:18px; padding:14px; }
@@ -609,8 +706,7 @@ function Styles() {
     .ct-tgl{ display:flex; align-items:center; gap:6px; font-size:12.5px; color:var(--muted); }
     .ct-alasan{ font-size:13.5px; line-height:1.5; color:#39433c; }
     .ct-actions{ display:flex; gap:9px; margin-top:3px; }
-    .act{ flex:1; display:flex; align-items:center; justify-content:center; gap:6px; padding:10px; border-radius:12px;
-      font-weight:600; font-size:13.5px; cursor:pointer; border:1px solid var(--line); font-family:inherit; }
+    .act{ flex:1; display:flex; align-items:center; justify-content:center; gap:6px; padding:10px; border-radius:12px; font-weight:600; font-size:13.5px; cursor:pointer; border:1px solid var(--line); font-family:inherit; }
     .act.setuju{ background:var(--green); color:#fff; border-color:var(--green); }
     .act.tolak{ background:var(--red-l); color:var(--red); border-color:transparent; }
 
@@ -631,49 +727,63 @@ function Styles() {
 
     .nav{ display:flex; background:var(--card); border-top:1px solid var(--line); padding:9px 8px max(14px,env(safe-area-inset-bottom)); }
     @media (min-width:600px){ .nav{ padding:9px 8px 14px; } }
-    .nav-btn{ flex:1; display:flex; flex-direction:column; align-items:center; gap:4px; background:none; border:none;
-      color:var(--muted); font-size:11px; font-weight:600; cursor:pointer; font-family:inherit; transition:color .2s; padding:4px; }
+    .nav-btn{ flex:1; display:flex; flex-direction:column; align-items:center; gap:4px; background:none; border:none; color:var(--muted); font-size:11px; font-weight:600; cursor:pointer; font-family:inherit; transition:color .2s; padding:4px; }
     .nav-btn.on{ color:var(--green); }
 
-    .modal-bg{ position:absolute; inset:0; background:rgba(15,25,20,.5); backdrop-filter:blur(3px);
-      display:flex; align-items:flex-end; z-index:50; animation:fade .2s; }
-    .modal{ background:var(--bg); width:100%; border-radius:28px 28px 0 0; padding:20px 18px max(24px,env(safe-area-inset-bottom));
-      display:flex; flex-direction:column; gap:12px; max-height:92%; overflow-y:auto; animation:up .26s cubic-bezier(.2,.8,.2,1); }
+    .modal-bg{ position:absolute; inset:0; background:rgba(15,25,20,.5); backdrop-filter:blur(3px); display:flex; align-items:flex-end; z-index:50; animation:fade .2s; }
+    .modal{ background:var(--bg); width:100%; border-radius:28px 28px 0 0; padding:20px 18px max(24px,env(safe-area-inset-bottom)); display:flex; flex-direction:column; gap:12px; max-height:92%; overflow-y:auto; animation:up .26s cubic-bezier(.2,.8,.2,1); }
     .modal.cap{ gap:10px; }
     .modal-top{ display:flex; justify-content:space-between; align-items:center; }
     .modal-top h3{ font-family:'Bricolage Grotesque',sans-serif; font-size:18px; font-weight:700; }
     .x{ background:rgba(0,0,0,.06); border:none; border-radius:10px; padding:6px; cursor:pointer; color:var(--ink); display:grid; place-items:center; }
 
-    .cam-wrap{ width:160px; height:160px; border-radius:24px; overflow:hidden; align-self:center;
-      background:#0c130f; display:grid; place-items:center; }
+    .cam-wrap{ width:160px; height:160px; border-radius:24px; overflow:hidden; align-self:center; background:#0c130f; display:grid; place-items:center; }
     .cam-video{ width:100%; height:100%; object-fit:cover; transform:scaleX(-1); }
     .cam-shot{ width:100%; height:100%; object-fit:cover; }
     .cam-fallback{ color:#cfd6d0; text-align:center; padding:14px; display:flex; flex-direction:column; align-items:center; gap:8px; font-size:11.5px; }
-    .mini-btn{ display:inline-flex; align-items:center; gap:6px; align-self:center; background:var(--green); color:#fff;
-      border:none; padding:9px 16px; border-radius:22px; font-weight:600; font-size:13px; cursor:pointer; font-family:inherit; }
+    .mini-btn{ display:inline-flex; align-items:center; gap:6px; align-self:center; background:var(--green); color:#fff; border:none; padding:9px 16px; border-radius:22px; font-weight:600; font-size:13px; cursor:pointer; font-family:inherit; }
     .mini-btn.ghost{ background:rgba(0,0,0,.06); color:var(--ink); }
     .mini-btn.shoot{ margin-top:2px; }
 
-    .loc-box{ display:flex; align-items:center; gap:8px; background:var(--card); border:1px solid var(--line);
-      border-radius:14px; padding:12px 14px; font-size:12.5px; font-weight:500; color:var(--muted); }
+    .loc-box{ display:flex; align-items:center; gap:8px; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:12px 14px; font-size:12.5px; font-weight:500; color:var(--muted); }
     .loc-box.ok{ background:var(--green-l); border-color:transparent; color:var(--green-d); }
     .loc-box.warn{ background:var(--amber-l); border-color:transparent; color:var(--amber); }
 
     .fld-lbl{ font-size:12.5px; font-weight:600; color:var(--muted); }
     .tipe-grid{ display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-    .tipe-opt{ display:flex; align-items:center; gap:8px; padding:11px 12px; border-radius:13px; cursor:pointer;
-      border:1.5px solid var(--line); background:var(--card); font-size:12.5px; font-weight:600; color:var(--ink); font-family:inherit; }
+    .tipe-opt{ display:flex; align-items:center; gap:8px; padding:11px 12px; border-radius:13px; cursor:pointer; border:1.5px solid var(--line); background:var(--card); font-size:12.5px; font-weight:600; color:var(--ink); font-family:inherit; }
     .tipe-opt.on{ border-color:var(--green); background:var(--green-l); color:var(--green-d); }
     .fld-row{ display:flex; gap:10px; } .fld-row > div{ flex:1; display:flex; flex-direction:column; gap:5px; }
-    .inp{ width:100%; border:1.5px solid var(--line); border-radius:12px; padding:11px 12px; font-size:13.5px;
-      font-family:inherit; background:var(--card); color:var(--ink); }
+    .inp{ width:100%; border:1.5px solid var(--line); border-radius:12px; padding:11px 12px; font-size:13.5px; font-family:inherit; background:var(--card); color:var(--ink); }
     .inp:focus{ outline:none; border-color:var(--green); }
     .ta{ resize:none; }
+    .inp-ic{ display:flex; align-items:center; gap:8px; border:1.5px solid var(--line); border-radius:12px; padding:0 12px; background:var(--card); color:var(--muted); }
+    .inp-ic:focus-within{ border-color:var(--green); }
+    .inp-ic input{ flex:1; border:none; outline:none; padding:11px 0; font-size:13.5px; font-family:inherit; background:transparent; color:var(--ink); }
 
     .empty{ text-align:center; color:#A9B2AC; padding:50px 20px; display:flex; flex-direction:column; align-items:center; gap:12px; }
     .empty p{ font-size:13.5px; }
     .center-load{ flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; color:var(--muted); min-height:100dvh; }
+    .center-load.inline{ min-height:240px; }
     .spin{ animation:spin 1s linear infinite; }
+
+    /* auth */
+    .auth-wrap{ flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:28px 22px; gap:4px; min-height:100dvh; }
+    .auth-brand{ font-family:'Bricolage Grotesque',sans-serif; font-weight:800; font-size:38px; color:var(--green-d); letter-spacing:-1px; }
+    .auth-brand .dot{ color:var(--green); }
+    .auth-sub{ color:var(--muted); font-size:13.5px; margin-bottom:18px; }
+    .auth-card{ width:100%; max-width:360px; background:var(--card); border:1px solid var(--line); border-radius:22px; padding:20px; display:flex; flex-direction:column; gap:10px; box-shadow:0 18px 40px -24px rgba(20,40,30,.35); }
+    .auth-tabs{ display:flex; background:var(--bg); border-radius:13px; padding:4px; margin-bottom:4px; }
+    .auth-tabs button{ flex:1; border:none; background:none; padding:9px; border-radius:10px; font-weight:600; font-size:13.5px; color:var(--muted); cursor:pointer; font-family:inherit; transition:all .2s; }
+    .auth-tabs button.on{ background:var(--card); color:var(--green-d); box-shadow:0 2px 6px -2px rgba(0,0,0,.12); }
+    .auth-msg{ background:var(--amber-l); color:var(--amber); border-radius:10px; padding:9px 12px; font-size:12px; font-weight:500; }
+    .auth-foot{ color:var(--muted); font-size:11.5px; text-align:center; margin-top:14px; max-width:320px; }
+
+    .cfg{ flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; text-align:center; padding:30px; color:var(--muted); min-height:100dvh; }
+    .cfg h3{ font-family:'Bricolage Grotesque',sans-serif; color:var(--ink); }
+    .cfg p{ font-size:13px; line-height:1.6; max-width:320px; }
+    .cfg code{ background:var(--green-l); color:var(--green-d); padding:1px 5px; border-radius:5px; font-size:11.5px; }
+
     @keyframes spin{ to{ transform:rotate(360deg); } }
     @keyframes fade{ from{ opacity:0; } }
     @keyframes up{ from{ transform:translateY(40px); opacity:.5; } }

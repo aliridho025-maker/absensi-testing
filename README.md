@@ -1,37 +1,44 @@
-# Hadir· — Aplikasi Absensi Perusahaan
+# Hadir· — Aplikasi Absensi Perusahaan (Supabase, multi-user)
 
-Prototipe absensi: clock in/out, GPS + foto selfie, dan manajemen cuti/izin
-dengan mode Admin. Dibuat dengan React + Vite. Data disimpan di `localStorage`.
+Absensi dengan login per karyawan: clock in/out (GPS + foto selfie),
+manajemen cuti/izin, dan mode Admin untuk persetujuan. Data tersimpan di
+Supabase (PostgreSQL) dengan Row Level Security.
 
-## Jalankan secara lokal
+## 1. Siapkan Supabase
+1. Buat akun & project baru di https://supabase.com (gratis untuk memulai).
+2. Buka **SQL Editor** → tempel seluruh isi `supabase_setup.sql` → **Run**.
+   (Ini membuat tabel profiles/attendance/leaves + kebijakan RLS + trigger.)
+3. (Untuk testing cepat) Buka **Authentication → Sign In / Providers → Email**
+   dan **matikan "Confirm email"**, supaya akun baru bisa langsung login.
+4. Buka **Project Settings → API**, salin:
+   - **Project URL**  → jadi `VITE_SUPABASE_URL`
+   - **anon public**  → jadi `VITE_SUPABASE_ANON_KEY`
 
+## 2. Jalankan lokal
 ```bash
 npm install
+cp .env.example .env      # lalu isi VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY
 npm run dev
 ```
 
-Buka http://localhost:5173
+## 3. Deploy ke Vercel
+- Push ke GitHub → import di Vercel (auto-detect Vite).
+- **Penting:** di Vercel → Project → **Settings → Environment Variables**,
+  tambahkan `VITE_SUPABASE_URL` dan `VITE_SUPABASE_ANON_KEY` (nilai sama
+  seperti .env), lalu **Redeploy**.
 
-## Deploy ke Vercel
+## 4. Buat admin
+1. Buka aplikasi → tab **Daftar** → buat akun untuk dirimu.
+2. Di Supabase **SQL Editor**, jalankan (ganti emailnya):
+   ```sql
+   update public.profiles set role = 'admin'
+   where id = (select id from auth.users where email = 'kamu@email.com');
+   ```
+3. Logout & login lagi → sekarang masuk sebagai Admin.
 
-### Cara A — lewat GitHub (paling mudah, otomatis update)
-1. Buat repo baru di GitHub, lalu push folder ini ke sana.
-2. Buka https://vercel.com → **Add New → Project** → **Import** repo tadi.
-3. Vercel otomatis mendeteksi Vite. Biarkan setelan default:
-   - Build Command: `npm run build`
-   - Output Directory: `dist`
-4. Klik **Deploy**. Selesai — dapat URL `https://namamu.vercel.app`.
-
-### Cara B — lewat Vercel CLI (tanpa GitHub)
-```bash
-npm install -g vercel
-vercel
-```
-Ikuti promptnya (login + konfirmasi setelan). Untuk versi final: `vercel --prod`.
-
-## Catatan penting
-- **Kamera & GPS butuh HTTPS.** URL Vercel sudah HTTPS, jadi aman.
-- **localStorage** menyimpan data di perangkat masing-masing (cocok untuk demo).
-  Untuk produksi multi-user, ganti fungsi `loadData` / `saveData` di
-  `src/App.jsx` dengan panggilan ke API backend Anda.
-- Tap tombol "Karyawan" di kanan atas untuk beralih ke mode **Admin**.
+## Catatan
+- **RLS aktif**: karyawan hanya melihat datanya sendiri; admin melihat semua.
+  Kunci `anon` aman dipakai di frontend selama RLS aktif.
+- Foto selfie kini disimpan sebagai base64 di kolom `foto`. Untuk skala besar,
+  pindahkan ke **Supabase Storage** (peningkatan opsional berikutnya).
+- Kamera & GPS butuh HTTPS — URL Vercel sudah HTTPS.
